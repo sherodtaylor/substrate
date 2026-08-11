@@ -16,6 +16,7 @@ package controlapi
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -26,6 +27,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agent-substrate/substrate/cmd/ateapi/internal/store"
 	"github.com/agent-substrate/substrate/cmd/ateapi/internal/store/ateredis"
 	"github.com/agent-substrate/substrate/cmd/ateapi/internal/workercache"
 	"github.com/agent-substrate/substrate/internal/ateinterceptors"
@@ -176,6 +178,11 @@ type FakeAteletServer struct {
 
 	CheckpointCalled  bool
 	CheckpointRequest *ateletpb.CheckpointRequest
+	// CheckpointHook, when set, runs inside Checkpoint after the request is
+	// recorded and before the response is returned; a non-nil error is
+	// returned to the caller. Tests use it to interleave cluster events with
+	// an in-flight checkpoint (e.g. the worker pod dying at runsc teardown).
+	CheckpointHook func(ctx context.Context, req *ateletpb.CheckpointRequest) error
 
 	RestoreCalled  bool
 	RestoreRequest *ateletpb.RestoreRequest
@@ -197,6 +204,7 @@ func (f *FakeAteletServer) Reset() {
 
 	f.CheckpointCalled = false
 	f.CheckpointRequest = nil
+	f.CheckpointHook = nil
 
 	f.RestoreCalled = false
 	f.RestoreRequest = nil
@@ -239,6 +247,12 @@ func (f *FakeAteletServer) Checkpoint(ctx context.Context, req *ateletpb.Checkpo
 
 	f.CheckpointCalled = true
 	f.CheckpointRequest = proto.Clone(req).(*ateletpb.CheckpointRequest)
+
+	if f.CheckpointHook != nil {
+		if err := f.CheckpointHook(ctx, req); err != nil {
+			return nil, err
+		}
+	}
 
 	return &ateletpb.CheckpointResponse{}, nil
 }
@@ -2252,6 +2266,89 @@ func TestSuspendActor(t *testing.T) {
 	}
 	if _, err := tc.client.GetActorSnapshot(context.Background(), &ateapipb.GetActorSnapshotRequest{Snapshot: snapshotRef}); err != nil {
 		t.Fatalf("snapshot metadata disappeared after tag deletion: %v", err)
+	}
+}
+
+// TestSuspendActor_WorkerPodGoneAtTeardown_PromotesSnapshot reproduces
+// upstream #818 (U10): on the gVisor path `runsc checkpoint` destroys the
+// sandbox, so the worker pod can die as teardown collateral while the suspend
+// workflow is still between checkpoint and finalization. The dead-worker
+// cleanup used to flip the SUSPENDING actor to CRASHED and wipe
+// InProgressSnapshotName, so the durably written checkpoint was never
+// promoted to an ActorSnapshot and every SuspendActor retry wedged on
+// MarkSuspendingStep's FailedPrecondition (got CRASHED, want RUNNING).
+//
+// The suspend must instead complete: the syncer leaves a SUSPENDING actor to
+// the suspend workflow, and FinalizeSuspendedStep promotes the snapshot even
+// though the worker vanished mid-flight.
+func TestSuspendActor_WorkerPodGoneAtTeardown_PromotesSnapshot(t *testing.T) {
+	ns := namespaceForTest("ns-suspend-teardown")
+	tc := setupTest(t, ns)
+	defer tc.cleanup()
+
+	createTemplate(t, tc, ns)
+	createWorkerPod(t, tc, ns, "worker-1", "node1", "pool1")
+	name := "id1"
+
+	if _, err := tc.client.CreateActor(context.Background(), &ateapipb.CreateActorRequest{Actor: &ateapipb.Actor{
+		Metadata:               &ateapipb.ResourceMetadata{Atespace: testAtespace, Name: name},
+		ActorTemplateNamespace: ns,
+		ActorTemplateName:      "tmpl1",
+	}}); err != nil {
+		t.Fatalf("CreateActor failed: %v", err)
+	}
+	if _, err := tc.client.ResumeActor(context.Background(), &ateapipb.ResumeActorRequest{
+		Actor: &ateapipb.ObjectRef{Atespace: testAtespace, Name: name},
+	}); err != nil {
+		t.Fatalf("ResumeActor failed: %v", err)
+	}
+
+	// While the checkpoint RPC is in flight, kill the worker pod and block
+	// until the syncer has fully processed the death (worker row deleted), so
+	// the workflow's finalization deterministically runs against the
+	// post-cleanup store state — the interleaving observed in #818.
+	tc.fakeAtelet.CheckpointHook = func(ctx context.Context, _ *ateletpb.CheckpointRequest) error {
+		if err := tc.k8sClient.CoreV1().Pods(ns).Delete(ctx, "worker-1", metav1.DeleteOptions{
+			GracePeriodSeconds: ptr.To[int64](0),
+		}); err != nil {
+			return fmt.Errorf("deleting worker pod: %w", err)
+		}
+		return wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, 10*time.Second, true, func(ctx context.Context) (bool, error) {
+			_, gerr := tc.persistence.GetWorker(ctx, ns, "pool1", "worker-1")
+			return errors.Is(gerr, store.ErrNotFound), nil
+		})
+	}
+
+	suspended, err := tc.client.SuspendActor(context.Background(), &ateapipb.SuspendActorRequest{
+		Actor: &ateapipb.ObjectRef{Atespace: testAtespace, Name: name},
+	})
+	if err != nil {
+		t.Fatalf("SuspendActor failed: %v", err)
+	}
+	if got := suspended.GetActor().GetStatus(); got != ateapipb.Actor_STATUS_SUSPENDED {
+		t.Errorf("suspended actor status = %v, want %v", got, ateapipb.Actor_STATUS_SUSPENDED)
+	}
+	ref := suspended.GetActor().GetLatestSnapshot()
+	if ref.GetName() == "" {
+		t.Fatalf("suspend did not promote the checkpoint to an ActorSnapshot: %v", suspended)
+	}
+	if _, err := tc.client.GetActorSnapshot(context.Background(), &ateapipb.GetActorSnapshotRequest{
+		Snapshot: &ateapipb.ActorSnapshotRef{Reference: &ateapipb.ActorSnapshotRef_Snapshot{Snapshot: ref}},
+	}); err != nil {
+		t.Fatalf("GetActorSnapshot failed: %v", err)
+	}
+
+	stored, err := tc.client.GetActor(context.Background(), &ateapipb.GetActorRequest{
+		Actor: &ateapipb.ObjectRef{Atespace: testAtespace, Name: name},
+	})
+	if err != nil {
+		t.Fatalf("GetActor failed: %v", err)
+	}
+	if stored.GetStatus() != ateapipb.Actor_STATUS_SUSPENDED {
+		t.Errorf("stored status = %v, want %v", stored.GetStatus(), ateapipb.Actor_STATUS_SUSPENDED)
+	}
+	if stored.GetWorkerAssignment() != nil {
+		t.Errorf("stored WorkerAssignment = %v, want cleared", stored.GetWorkerAssignment())
 	}
 }
 

@@ -25,6 +25,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -701,29 +702,59 @@ func (s *AteomService) CheckpointWorkload(ctx context.Context, req *ateompb.Chec
 		return nil, fmt.Errorf("while creating checkpoint directory: %w", err)
 	}
 
-	// Always take durable-dir snapshot if at least one container has a durable-dir volume mount.
-	// TODO(dberkov): this is a temporary workaround until gVisor supports taking durable-dir snapshots in a single request with the process snapshot.
-	switch req.GetScope() {
-	case ateompb.SnapshotScope_SNAPSHOT_SCOPE_DATA:
-		var ddv []string
-		for _, ctr := range req.GetSpec().GetContainers() {
-			for _, m := range ctr.GetDurableDirVolumeMounts() {
-				ddv = append(ddv, m.GetMountPath())
+	// The capture below is destructive: once the images are written the
+	// sandbox is gone (see the comment after the switch). A retried
+	// CheckpointWorkload — atelet re-driving persist after a post-capture
+	// failure (#818) — must therefore not re-run runsc against the dead
+	// sandbox; the images already on disk ARE the actor's captured state, so
+	// report them again instead of failing the suspend forever. The sentinel
+	// is written only after a successful capture and lives inside the
+	// checkpoint-state dir, so it is wiped together with the images by
+	// atelet's resetActorDirs once persist succeeds (and by the reset at the
+	// start of a restore).
+	if captureComplete(checkpointPath) {
+		// A LOCAL (pause) checkpoint moves the images out of this dir at
+		// persist time, so a sentinel with no images means the capture was
+		// already persisted. Fail plainly (retriable) rather than reporting
+		// an empty snapshot, which atelet treats as a crash-worthy invalid
+		// capture.
+		files, err := listSnapshotFiles(checkpointPath)
+		if err != nil {
+			return nil, fmt.Errorf("while listing checkpoint files: %w", err)
+		}
+		if len(files) == 0 {
+			return nil, fmt.Errorf("capture already complete but no snapshot images remain in %s", checkpointPath)
+		}
+		slog.InfoContext(ctx, "Checkpoint capture already complete; skipping runsc capture",
+			"actor", actorRef, "actorUID", req.GetActorUid())
+	} else {
+		// Always take durable-dir snapshot if at least one container has a durable-dir volume mount.
+		// TODO(dberkov): this is a temporary workaround until gVisor supports taking durable-dir snapshots in a single request with the process snapshot.
+		switch req.GetScope() {
+		case ateompb.SnapshotScope_SNAPSHOT_SCOPE_DATA:
+			var ddv []string
+			for _, ctr := range req.GetSpec().GetContainers() {
+				for _, m := range ctr.GetDurableDirVolumeMounts() {
+					ddv = append(ddv, m.GetMountPath())
+				}
 			}
+			if len(ddv) == 0 {
+				return nil, fmt.Errorf("no durable-dir volumes found for DATA snapshot")
+			}
+			if err := rcmd.cmdFsCheckpoint(ctx, "pause", checkpointPath, ddv); err != nil {
+				return nil, fmt.Errorf("while fscheckpointing durable-dir %q: %w", ddv[0], err)
+			}
+		case ateompb.SnapshotScope_SNAPSHOT_SCOPE_FULL:
+			// Checkpoint pause container (root of the sandbox)
+			if err := rcmd.cmdCheckpoint(ctx, "pause", checkpointPath); err != nil {
+				return nil, fmt.Errorf("while checkpointing pause: %w", err)
+			}
+		default:
+			return nil, fmt.Errorf("unsupported snapshot scope: %v", req.GetScope())
 		}
-		if len(ddv) == 0 {
-			return nil, fmt.Errorf("no durable-dir volumes found for DATA snapshot")
+		if err := markCaptureComplete(checkpointPath); err != nil {
+			return nil, fmt.Errorf("while marking capture complete: %w", err)
 		}
-		if err := rcmd.cmdFsCheckpoint(ctx, "pause", checkpointPath, ddv); err != nil {
-			return nil, fmt.Errorf("while fscheckpointing durable-dir %q: %w", ddv[0], err)
-		}
-	case ateompb.SnapshotScope_SNAPSHOT_SCOPE_FULL:
-		// Checkpoint pause container (root of the sandbox)
-		if err := rcmd.cmdCheckpoint(ctx, "pause", checkpointPath); err != nil {
-			return nil, fmt.Errorf("while checkpointing pause: %w", err)
-		}
-	default:
-		return nil, fmt.Errorf("unsupported snapshot scope: %v", req.GetScope())
 	}
 
 	// The sandbox is gone as of the checkpoint above, so the ateom is back to
@@ -777,8 +808,28 @@ func (s *AteomService) CheckpointWorkload(ctx context.Context, req *ateompb.Chec
 	return &ateompb.CheckpointWorkloadResponse{SnapshotFiles: snapshotFiles}, nil
 }
 
+// captureCompleteSentinel marks a checkpoint-state dir whose runsc capture
+// finished successfully, so a retried CheckpointWorkload can trust (and
+// re-report) the images instead of re-running runsc against the sandbox the
+// capture destroyed. It sits beside the images and shares their lifetime;
+// listSnapshotFiles excludes it from the reported snapshot set.
+const captureCompleteSentinel = ".capture-complete"
+
+// captureComplete reports whether checkpointPath holds a completed capture.
+func captureComplete(checkpointPath string) bool {
+	_, err := os.Stat(filepath.Join(checkpointPath, captureCompleteSentinel))
+	return err == nil
+}
+
+// markCaptureComplete records that the runsc capture into checkpointPath
+// finished successfully.
+func markCaptureComplete(checkpointPath string) error {
+	return os.WriteFile(filepath.Join(checkpointPath, captureCompleteSentinel), nil, 0o600)
+}
+
 // listSnapshotFiles returns the (relative) names of regular files directly under
-// dir, which atelet ships to object storage as the snapshot.
+// dir, which atelet ships to object storage as the snapshot. The
+// capture-complete sentinel is ateom-internal bookkeeping and is excluded.
 func listSnapshotFiles(dir string) ([]string, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -786,7 +837,7 @@ func listSnapshotFiles(dir string) ([]string, error) {
 	}
 	var files []string
 	for _, e := range entries {
-		if e.Type().IsRegular() {
+		if e.Type().IsRegular() && e.Name() != captureCompleteSentinel {
 			files = append(files, e.Name())
 		}
 	}
