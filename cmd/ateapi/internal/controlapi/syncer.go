@@ -330,7 +330,9 @@ func (s *WorkerPoolSyncer) enqueueStoredWorkers(ctx context.Context) {
 
 // releaseActorOnDeadWorker resets the actor bound to a vanishing worker pod. An
 // actor that already reached STATUS_SUSPENDED (it saved its state cleanly during
-// graceful termination) is left untouched and remains resumable. An actor that
+// graceful termination) is left untouched and remains resumable, and a
+// STATUS_SUSPENDING actor is left for its suspend workflow to adjudicate (its
+// checkpoint may already be durable; see the comment below). An actor that
 // was still running when the pod disappeared is moved to STATUS_CRASHED and its
 // pod pointers are cleared.
 //
@@ -368,12 +370,23 @@ func (s *WorkerPoolSyncer) releaseActorOnDeadWorker(ctx context.Context, namespa
 	if actor.Status == ateapipb.Actor_STATUS_SUSPENDED {
 		return nil
 	}
+	// A SUSPENDING actor is mid-suspend and stays with the suspend workflow
+	// (#818): on the gVisor path the checkpoint destroys the sandbox, so the
+	// worker pod dying here is expected teardown collateral — and the
+	// checkpoint may already be durable in the snapshot store. Crashing the
+	// actor (and wiping InProgressSnapshotName) would orphan that snapshot
+	// and permanently wedge the suspend, whose MarkSuspendingStep requires
+	// STATUS_RUNNING on retry. The workflow adjudicates instead:
+	// FinalizeSuspendedStep promotes the snapshot when the checkpoint RPC
+	// succeeded, and CallAteletSuspendStep's worker-pod-gone guard crashes
+	// the actor when nothing was written.
+	if actor.Status == ateapipb.Actor_STATUS_SUSPENDING {
+		return nil
+	}
 	opName := ateattr.OperationUnknown
 	switch actor.GetStatus() {
 	case ateapipb.Actor_STATUS_RESUMING:
 		opName = ateattr.OperationResume
-	case ateapipb.Actor_STATUS_SUSPENDING:
-		opName = ateattr.OperationSuspend
 	case ateapipb.Actor_STATUS_PAUSING:
 		opName = ateattr.OperationPause
 	}

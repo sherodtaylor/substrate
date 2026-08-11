@@ -757,7 +757,11 @@ func TestReleaseActorOnDeadWorker_StatusTransitions(t *testing.T) {
 	}{
 		{name: "running becomes crashed", start: ateapipb.Actor_STATUS_RUNNING, wantStatus: ateapipb.Actor_STATUS_CRASHED, wantOp: ateattr.OperationUnknown, wantMetric: true},
 		{name: "resuming becomes crashed", start: ateapipb.Actor_STATUS_RESUMING, wantStatus: ateapipb.Actor_STATUS_CRASHED, wantOp: ateattr.OperationResume, wantMetric: true},
-		{name: "suspending becomes crashed", start: ateapipb.Actor_STATUS_SUSPENDING, wantStatus: ateapipb.Actor_STATUS_CRASHED, wantOp: ateattr.OperationSuspend, wantMetric: true},
+		// A SUSPENDING actor is left to the suspend workflow: on the gVisor
+		// path the checkpoint destroys the sandbox, so the worker pod dying
+		// here is expected teardown collateral and the checkpoint may already
+		// be durable (#818).
+		{name: "suspending left for suspend workflow", start: ateapipb.Actor_STATUS_SUSPENDING, wantStatus: ateapipb.Actor_STATUS_SUSPENDING, wantMetric: false},
 		{name: "pausing becomes crashed", start: ateapipb.Actor_STATUS_PAUSING, wantStatus: ateapipb.Actor_STATUS_CRASHED, wantOp: ateattr.OperationPause, wantMetric: true},
 		{name: "suspended stays suspended", start: ateapipb.Actor_STATUS_SUSPENDED, wantStatus: ateapipb.Actor_STATUS_SUSPENDED, wantMetric: false},
 	}
@@ -823,6 +827,74 @@ func TestReleaseActorOnDeadWorker_StatusTransitions(t *testing.T) {
 		})
 	}
 
+}
+
+// TestReleaseActorOnDeadWorker_SuspendingKeepsInProgressSnapshot pins the U10
+// (#818) fix: when a SUSPENDING actor's worker pod disappears — the expected
+// collateral of gVisor's destructive post-checkpoint teardown — the syncer
+// must not crash the actor or wipe its in-progress suspend marker. The
+// checkpoint may already be durable in the snapshot store; crashing here
+// permanently wedged the suspend (MarkSuspendingStep requires RUNNING) and
+// orphaned the uploaded snapshot. The suspend workflow adjudicates instead:
+// FinalizeSuspendedStep promotes the snapshot when the checkpoint RPC
+// succeeded, and CallAteletSuspendStep's worker-pod-gone guard crashes the
+// actor when nothing was written.
+func TestReleaseActorOnDeadWorker_SuspendingKeepsInProgressSnapshot(t *testing.T) {
+	ctx := context.Background()
+	persistence, cleanup := storetest.SetupTestStore(t)
+	defer cleanup()
+	s := &WorkerPoolSyncer{persistence: persistence}
+
+	ns, pool, pod, ip := "ns-suspending", "pool1", "worker-suspending", "10.0.0.4"
+	atespace, actorID := "team-suspending", "actor-suspending"
+	createdActor, err := persistence.CreateActor(ctx, &ateapipb.Actor{
+		Metadata:               &ateapipb.ResourceMetadata{Name: actorID, Atespace: atespace},
+		ActorTemplateNamespace: ns,
+		ActorTemplateName:      "tmpl",
+		Status:                 ateapipb.Actor_STATUS_SUSPENDING,
+		WorkerAssignment: &ateapipb.WorkerAssignment{
+			WorkerNamespace: ns, WorkerPool: pool, WorkerPod: pod, WorkerPodIp: ip, WorkerPodUid: "uid",
+		},
+		InProgressSnapshotName:               "durable-checkpoint",
+		InProgressSnapshotSourceActorVersion: 7,
+	})
+	if err != nil {
+		t.Fatalf("create actor: %v", err)
+	}
+	if err := persistence.CreateWorker(ctx, &ateapipb.Worker{
+		WorkerNamespace: ns, WorkerPool: pool, WorkerPod: pod, Ip: ip,
+		WorkerPodUid: "08675309-4a65-6e6e-7973-6e756d626572", NodeName: "node1",
+		SandboxClass: "gvisor",
+		State:        ateapipb.Worker_STATE_ACTIVE,
+		Assignment: &ateapipb.Assignment{
+			ActorTemplate: &ateapipb.KubeNamespacedObjectRef{Namespace: ns, Name: "tmpl"},
+			Actor:         &ateapipb.ObjectRef{Atespace: atespace, Name: actorID},
+			ActorUid:      createdActor.GetMetadata().GetUid(),
+		},
+	}); err != nil {
+		t.Fatalf("create worker: %v", err)
+	}
+
+	if err := s.releaseActorOnDeadWorker(ctx, ns, pool, pod); err != nil {
+		t.Fatalf("releaseActorOnDeadWorker: %v", err)
+	}
+
+	got, err := persistence.GetActor(ctx, resources.ActorRef{Name: actorID, Atespace: atespace})
+	if err != nil {
+		t.Fatalf("get actor: %v", err)
+	}
+	if got.GetStatus() != ateapipb.Actor_STATUS_SUSPENDING {
+		t.Errorf("actor status = %v, want %v", got.GetStatus(), ateapipb.Actor_STATUS_SUSPENDING)
+	}
+	if got.GetInProgressSnapshotName() != "durable-checkpoint" {
+		t.Errorf("InProgressSnapshotName = %q, want preserved %q", got.GetInProgressSnapshotName(), "durable-checkpoint")
+	}
+	if got.GetInProgressSnapshotSourceActorVersion() != 7 {
+		t.Errorf("InProgressSnapshotSourceActorVersion = %d, want preserved 7", got.GetInProgressSnapshotSourceActorVersion())
+	}
+	if got.GetWorkerAssignment() == nil {
+		t.Errorf("WorkerAssignment = nil, want left for the suspend workflow to clear")
+	}
 }
 
 type conflictStore struct {
