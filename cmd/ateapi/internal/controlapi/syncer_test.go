@@ -308,6 +308,74 @@ func TestSyncer_DeleteBoundWorker_ClearsActor(t *testing.T) {
 	}
 }
 
+// TestSyncer_FailedPodReapsWorker pins the eviction gap: a pod that dies
+// terminally (Failed phase — evicted, OOM-killed) but is never deleted from
+// the API keeps no DeletionTimestamp, so only the phase reveals it will never
+// serve ateom again. The syncer must reap the store row (and release any
+// bound actor) instead of leaving the dead worker schedulable.
+func TestSyncer_FailedPodReapsWorker(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+
+	ns, pool, pod, ip := "ns-evicted", "pool1", "worker-evicted", "10.0.0.7"
+	workerPool := &atev1alpha1.WorkerPool{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      pool,
+			Namespace: ns,
+		},
+		Spec: atev1alpha1.WorkerPoolSpec{
+			SandboxClass: "gvisor",
+		},
+	}
+
+	persistence, fakeK8s, _, cleanup := setupSyncerTest(t, ctx, workerPool)
+	defer func() {
+		cancel()
+		cleanup()
+	}()
+	livePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      pod,
+			Namespace: ns,
+			UID:       "22222222-2222-2222-2222-222222222222",
+			Labels:    map[string]string{workerPodLabel: pool},
+		},
+		Spec: corev1.PodSpec{
+			NodeName:   "node1",
+			Containers: []corev1.Container{{Name: "main", Image: "nginx"}},
+		},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning, PodIP: ip,
+			PodIPs: []corev1.PodIP{{IP: ip}},
+		},
+	}
+	if _, err := fakeK8s.CoreV1().Pods(ns).Create(ctx, livePod, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("create pod: %v", err)
+	}
+	if err := wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, 2*time.Second, true, func(c context.Context) (bool, error) {
+		_, gerr := persistence.GetWorker(c, ns, pool, pod)
+		return gerr == nil, nil
+	}); err != nil {
+		t.Fatalf("worker row not materialised: %v", err)
+	}
+
+	// The pod is evicted: phase flips to Failed, the object stays in the API
+	// with no DeletionTimestamp.
+	failed := livePod.DeepCopy()
+	failed.Status.Phase = corev1.PodFailed
+	failed.Status.PodIP = ""
+	failed.Status.PodIPs = nil
+	if _, err := fakeK8s.CoreV1().Pods(ns).UpdateStatus(ctx, failed, metav1.UpdateOptions{}); err != nil {
+		t.Fatalf("update pod status: %v", err)
+	}
+
+	if err := wait.PollUntilContextTimeout(ctx, 50*time.Millisecond, 2*time.Second, true, func(c context.Context) (bool, error) {
+		_, gerr := persistence.GetWorker(c, ns, pool, pod)
+		return errors.Is(gerr, store.ErrNotFound), nil
+	}); err != nil {
+		t.Fatalf("worker row for Failed pod not reaped: %v", err)
+	}
+}
+
 func TestSyncer_OmittedFields(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 

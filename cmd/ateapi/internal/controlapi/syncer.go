@@ -187,6 +187,17 @@ func (s *WorkerPoolSyncer) reconcile(ctx context.Context, key workerKey) error {
 		// Deleted event.
 		return s.markWorkerDraining(ctx, key.namespace, key.pool, key.name)
 	}
+	if pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded {
+		// A terminally-dead pod (evicted, OOM-killed, completed) never runs
+		// ateom again, but the object can linger in the API for hours before
+		// pod GC with no DeletionTimestamp — without this check the store row
+		// survives and the scheduler keeps routing Run/Restore RPCs at a
+		// socket nobody serves.
+		slog.InfoContext(ctx, "Syncer: removing worker from store (pod terminally dead)",
+			slog.String("worker", key.namespace+"/"+key.name),
+			slog.String("phase", string(pod.Status.Phase)))
+		return s.reconcileDeadWorker(ctx, key.namespace, key.pool, key.name)
+	}
 	if !isWorkerEligible(pod) {
 		// No IP yet; a later update event re-enqueues the pod.
 		return nil
